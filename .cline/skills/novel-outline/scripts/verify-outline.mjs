@@ -1,306 +1,387 @@
 #!/usr/bin/env node
 /**
- * 校验 novel-outline 产出文档之间的机械一致性(零依赖,Node 18+)。
- *
- * 用法:   node verify-outline.mjs <书名-outline 目录>
- * 检查:
- *   1. 01–05 五份文档齐全
- *   2. 01 必备小节(一句话简介/简介/人物小传)与「📖 教学注释」存在;人物小传表头含「暗线身份」列;
- *      mermaid 节点 id 纯 ASCII;mermaid 标签与人物小传表对齐
- *   3. 02 必备小节(明线与暗线/全书结构/明线事件链)与教学注释存在
- *   4. 03 逐章表头含「暗线动态」「时间」「地点」列;存在逐章表并统计章数;章号唯一;03 引用的 F## 必须在 04 有定义
- *   5. 04 必备小节(伏笔表/统一名表/自检十问);伏笔编号格式;04 定义的
- *      F## 必须在 02/03 中被引用;统一名表的定稿名必须出现在 01
- *   6. 05 必备小节(人物关系图谱/时间线/地点线)与「📖 教学注释」存在;至少一张 mermaid 图;mermaid 节点 id 纯 ASCII
- * 输出:JSON { files, chapterCount, foreshadowingCount, mermaidBlocks, warningCount, warnings: [{ code, message, detail }] }
+ * Validate required novel-outline files and check basic cross-document consistency.
+ * Structural errors exit non-zero; semantic findings are warnings for human review.
+ * Node 18+, no dependencies.
  */
-import { readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import process from 'node:process'
 
-const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
+const REQUIRED_FILES = ['01-', '02-', '03-', '04-', '05-']
+const REQUIRED_SECTIONS = {
+  '01-': ['一句话核心', '主要人物'],
+  '02-': ['故事结构', '主线因果链', '高潮与结局'],
+  '03-': ['逐章大纲'],
+  '04-': ['自检'],
+  '05-': ['连续性待办'],
+}
+const ERROR_CODES = new Set([
+  'DUPLICATE_FILE',
+  'FILE_READ_ERROR',
+  'MISSING_FILE',
+  'MISSING_SECTION',
+  'NO_CHAPTER_TABLE',
+  'UNBALANCED_FENCE',
+  'CHAPTER_TABLE_MISSING_COLUMN',
+])
 
-const dir = process.argv[2]
-if (!dir) {
-  console.error('用法: node verify-outline.mjs <书名-outline 目录>')
+function fatal(message) {
+  console.error(message)
   process.exit(1)
 }
 
-function readFileByPrefix(prefix) {
+const input = process.argv[2]
+if (!input) {
+  fatal('用法: node verify-outline.mjs <书名-outline 目录>')
+}
+
+const dir = resolve(input)
+try {
+  if (!statSync(dir).isDirectory()) {
+    fatal(`输入路径不是目录: ${dir}`)
+  }
+} catch (error) {
+  fatal(`无法访问输入目录「${dir}」: ${error.message}`)
+}
+
+const findings = []
+function addFinding(code, message, detail = '') {
+  findings.push({
+    severity: ERROR_CODES.has(code) ? 'error' : 'warning',
+    code,
+    message,
+    detail,
+  })
+}
+
+let entries
+try {
+  entries = readdirSync(dir).sort()
+} catch (error) {
+  fatal(`无法读取输入目录「${dir}」: ${error.message}`)
+}
+
+const files = {}
+for (const prefix of REQUIRED_FILES) {
+  const matches = entries.filter(
+    (entry) => entry.startsWith(prefix) && entry.toLowerCase().endsWith('.md'),
+  )
+  if (matches.length === 0) {
+    addFinding('MISSING_FILE', `缺少 ${prefix}*.md`)
+    files[prefix] = null
+    continue
+  }
+  if (matches.length > 1) {
+    addFinding('DUPLICATE_FILE', `${prefix} 有多个候选文件,请保留唯一文件`, matches.join('、'))
+  }
+  const name = matches[0]
   try {
-    const name = readdirSync(dir).find(
-      (entry) => entry.startsWith(prefix) && entry.toLowerCase().endsWith('.md'),
-    )
-    if (!name) {
-      return null
-    }
-    return { name, text: readFileSync(join(dir, name), 'utf8') }
-  } catch {
+    files[prefix] = { name, text: readFileSync(join(dir, name), 'utf8') }
+  } catch (error) {
+    addFinding('FILE_READ_ERROR', `无法读取 ${name}`, error.message)
+    files[prefix] = null
+  }
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function getSection(text, title) {
+  const heading = new RegExp(`^##\\s+${escapeRegExp(title)}\\s*$`, 'm')
+  const match = heading.exec(text)
+  if (!match) {
     return null
   }
+  const start = match.index + match[0].length
+  const nextHeading = /^##\s+/gm
+  nextHeading.lastIndex = start
+  const next = nextHeading.exec(text)
+  return text.slice(start, next ? next.index : text.length)
 }
 
-function section(text, title) {
-  const start = text.indexOf(title)
-  if (start < 0) {
-    return ''
-  }
-  const next = text.indexOf('\n## ', start + title.length)
-  return next < 0 ? text.slice(start) : text.slice(start, next)
+function splitTableRow(line) {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim())
 }
 
-const SKIP_CELLS = new Set(['姓名', '章节', '编号', '定稿名'])
-
-function tableFirstColumn(sectionText) {
-  const values = []
-  for (const rawLine of sectionText.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (!line.startsWith('|')) {
-      continue
-    }
-    const value = (line.split('|')[1] ?? '').trim()
-    if (!value || SKIP_CELLS.has(value) || /^:?-+:?$/.test(value)) {
-      continue
-    }
-    values.push(value)
-  }
-  return values
-}
-
-const warnings = []
-const files = {}
-for (const prefix of ['01-', '02-', '03-', '04-', '05-']) {
-  files[prefix] = readFileByPrefix(prefix)
-  if (!files[prefix]) {
-    warnings.push({ code: 'MISSING_FILE', message: `缺少 ${prefix}*.md`, detail: '' })
-  }
-}
-
-// 01:必备小节 + 教学注释 + mermaid
-let overviewNames = new Set()
-let mermaidBlocks = 0
-if (files['01-']) {
-  for (const title of ['## 一句话简介', '## 简介', '## 人物小传']) {
-    if (!files['01-'].text.includes(title)) {
-      warnings.push({ code: 'MISSING_SECTION', message: `01 缺少「${title}」小节`, detail: '' })
-    }
-  }
-  if (!files['01-'].text.includes('📖')) {
-    warnings.push({
-      code: 'NO_TEACH_NOTE',
-      message: '01 缺少「📖 教学注释」引用块(面向小白的讲解是本 skill 的交付要求)',
-      detail: '',
-    })
-  }
-  overviewNames = new Set(tableFirstColumn(section(files['01-'].text, '## 人物小传')))
-  const overviewHeader = section(files['01-'].text, '## 人物小传')
+function firstColumn(sectionText, ignored = []) {
+  const ignoredSet = new Set(ignored)
+  return sectionText
     .split(/\r?\n/)
-    .find((l) => l.trim().startsWith('|'))
-  if (overviewHeader && !overviewHeader.includes('暗线身份')) {
-    warnings.push({
-      code: 'NO_DARKLINE_ID_COLUMN',
-      message: '01 人物小传表头缺「暗线身份」列(明暗双线的人物网是本 skill 的复杂度要求)',
-      detail: '',
-    })
-  }
-  const blocks = [...files['01-'].text.matchAll(/```mermaid\r?\n([\s\S]*?)```/g)]
-  mermaidBlocks = blocks.length
-  if (mermaidBlocks === 0) {
-    warnings.push({ code: 'NO_MERMAID', message: '01 中没有人物关系 mermaid 图', detail: '' })
-  }
-  const unknownLabels = new Set()
-  for (const block of blocks) {
-    const body = block[1]
-    for (const match of body.matchAll(/(^|\s)([^\s"'\[\]():]+)[[(]/g)) {
-      if (CJK.test(match[2])) {
-        warnings.push({
-          code: 'MERMAID_CJK_ID',
-          message: `mermaid 节点 id 含中文:「${match[2]}」,应改为 ASCII id、中文放引号内标签`,
-          detail: '',
-        })
-      }
+    .filter((line) => line.trim().startsWith('|'))
+    .map((line) => splitTableRow(line)[0] ?? '')
+    .filter((value) => value && !ignoredSet.has(value) && !/^:?-+:?$/.test(value))
+}
+
+function scanTableWidths(file) {
+  const lines = file.text.split(/\r?\n/)
+  for (let index = 0; index < lines.length; ) {
+    if (!lines[index].trim().startsWith('|')) {
+      index++
+      continue
     }
-    for (const match of body.matchAll(/\["([^"]+)"\]/g)) {
-      const core = match[1].replace(/\(.*?\)/g, '').trim()
-      if (core && !overviewNames.has(core)) {
-        unknownLabels.add(match[1])
-      }
+    const tableLines = []
+    while (index < lines.length && lines[index].trim().startsWith('|')) {
+      tableLines.push(lines[index])
+      index++
     }
-  }
-  if (unknownLabels.size > 0) {
-    warnings.push({
-      code: 'MERMAID_LABELS_NOT_IN_TABLE',
-      message: '以下 mermaid 标签未出现在 01 人物小传表(若为组织/地名可忽略):',
-      detail: [...unknownLabels].join('、'),
-    })
+    const expected = splitTableRow(tableLines[0]).length
+    const mismatches = tableLines
+      .map((line, offset) => ({ line: line.trim(), row: offset + 1 }))
+      .filter(({ line }) => splitTableRow(line).length !== expected)
+    if (mismatches.length > 0) {
+      addFinding(
+        'TABLE_COLUMN_MISMATCH',
+        `${file.name} 有表格行列数不一致`,
+        mismatches.map(({ row, line }) => `表内第 ${row} 行: ${line}`).join('\n'),
+      )
+    }
   }
 }
 
-// 02:必备小节 + 教学注释
-if (files['02-']) {
-  for (const title of ['## 明线与暗线', '## 全书结构', '## 明线事件链']) {
-    if (!files['02-'].text.includes(title)) {
-      warnings.push({ code: 'MISSING_SECTION', message: `02 缺少「${title}」小节`, detail: '' })
+function checkFences(file) {
+  let openFenceLength = 0
+  let openLine = 0
+  const lines = file.text.split(/\r?\n/)
+  for (let index = 0; index < lines.length; index++) {
+    const match = /^\s*(`{3,})(.*)$/.exec(lines[index])
+    if (!match) {
+      continue
+    }
+    const fenceLength = match[1].length
+    if (openFenceLength === 0) {
+      openFenceLength = fenceLength
+      openLine = index + 1
+    } else if (fenceLength >= openFenceLength && match[2].trim() === '') {
+      openFenceLength = 0
+      openLine = 0
     }
   }
-  if (!files['02-'].text.includes('📖')) {
-    warnings.push({ code: 'NO_TEACH_NOTE', message: '02 缺少「📖 教学注释」引用块', detail: '' })
+  if (openFenceLength > 0) {
+    addFinding(
+      'UNBALANCED_FENCE',
+      `${file.name} 有未闭合的 Markdown 代码围栏`,
+      `起始行 ${openLine}`,
+    )
   }
 }
 
-// 03:逐章表 + 章数 + 章号唯一
+for (const [prefix, required] of Object.entries(REQUIRED_SECTIONS)) {
+  const file = files[prefix]
+  if (!file) {
+    continue
+  }
+  for (const title of required) {
+    if (getSection(file.text, title) === null) {
+      addFinding('MISSING_SECTION', `${file.name} 缺少「## ${title}」小节`)
+    }
+  }
+}
+
+for (const prefix of REQUIRED_FILES) {
+  const file = files[prefix]
+  if (!file) {
+    continue
+  }
+  checkFences(file)
+  scanTableWidths(file)
+}
+
 let chapterCount = 0
-let text03 = ''
+let outlineText = ''
 if (files['03-']) {
-  text03 = files['03-'].text
-  if (!text03.includes('| 章节')) {
-    warnings.push({ code: 'NO_CHAPTER_TABLE', message: '03 缺少「| 章节 |」逐章表', detail: '' })
-  }
-  const header03 = text03.split(/\r?\n/).find((l) => l.includes('| 章节'))
-  if (header03 && !header03.includes('暗线动态')) {
-    warnings.push({
-      code: 'NO_DARKLINE_COLUMN',
-      message: '03 逐章表头缺「暗线动态」列(明暗双线是本 skill 的默认结构)',
-      detail: '',
-    })
-  }
-  if (header03 && !header03.includes('时间')) {
-    warnings.push({
-      code: 'NO_TIME_COLUMN',
-      message: '03 逐章表头缺「时间」列(与 05 时间线对齐,防时间穿帮)',
-      detail: '',
-    })
-  }
-  if (header03 && !header03.includes('地点')) {
-    warnings.push({
-      code: 'NO_LOCATION_COLUMN',
-      message: '03 逐章表头缺「地点」列(与 05 地点线对齐,防场景漂移)',
-      detail: '',
-    })
-  }
-  const numbers = []
-  for (const rawLine of text03.split(/\r?\n/)) {
-    const line = rawLine.trim()
+  outlineText = files['03-'].text
+  const lines = outlineText.split(/\r?\n/)
+  const chapterNumbers = []
+  let sawChapterTable = false
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].trim()
     if (!line.startsWith('|')) {
       continue
     }
-    const value = (line.split('|')[1] ?? '').trim()
-    if (/^\d+$/.test(value)) {
-      numbers.push(value)
+    const header = splitTableRow(line)
+    if (!header.includes('章节')) {
+      continue
+    }
+    sawChapterTable = true
+    const requiredColumns = ['章节', '一句话梗概', '冲突与选择', '结果/推进']
+    const missingColumns = requiredColumns.filter((column) => !header.includes(column))
+    if (missingColumns.length > 0) {
+      addFinding(
+        'CHAPTER_TABLE_MISSING_COLUMN',
+        '03 逐章表缺少核心列',
+        missingColumns.join('、'),
+      )
+    }
+    const chapterColumn = header.indexOf('章节')
+    index++
+    while (index < lines.length && lines[index].trim().startsWith('|')) {
+      const cells = splitTableRow(lines[index])
+      const value = cells[chapterColumn] ?? ''
+      const chapterNumber = /^(?:第)?(\d+)(?:章|回)?$/.exec(value)
+      const parsedChapterNumber = chapterNumber ? Number(chapterNumber[1]) : NaN
+      if (Number.isSafeInteger(parsedChapterNumber)) {
+        chapterNumbers.push(String(parsedChapterNumber))
+        for (const column of ['一句话梗概', '冲突与选择', '结果/推进']) {
+          const cell = cells[header.indexOf(column)] ?? ''
+          if (!cell || /^<.*>$/.test(cell)) {
+            addFinding(
+              'EMPTY_CHAPTER_DETAIL',
+              `03 第 ${parsedChapterNumber} 章的「${column}」未填写`,
+              lines[index].trim(),
+            )
+          }
+        }
+      } else if (!/^:?-+:?$/.test(value) && value !== '章节' && value) {
+        addFinding(
+          chapterNumber ? 'CHAPTER_NUMBER_OUT_OF_RANGE' : 'NON_NUMERIC_CHAPTER',
+          chapterNumber
+            ? `03 逐章表章节编号超出安全范围: ${value}`
+            : `03 逐章表章节编号无法识别: ${value}`,
+          lines[index].trim(),
+        )
+      }
+      index++
     }
   }
-  chapterCount = numbers.length
-  if (chapterCount === 0) {
-    warnings.push({ code: 'NO_CHAPTER_ROWS', message: '03 逐章表没有任何章节数字行', detail: '' })
+  chapterCount = chapterNumbers.length
+  if (!sawChapterTable || chapterCount === 0) {
+    addFinding('NO_CHAPTER_TABLE', '03 未找到有章节数据的逐章表')
   }
-  const dup = [...new Set(numbers.filter((v, i) => numbers.indexOf(v) !== i))]
-  if (dup.length > 0) {
-    warnings.push({
-      code: 'DUPLICATE_CHAPTER',
-      message: '03 逐章表章号重复:',
-      detail: dup.join('、'),
-    })
+  const duplicates = [...new Set(chapterNumbers.filter((number, i) => chapterNumbers.indexOf(number) !== i))]
+  if (duplicates.length > 0) {
+    addFinding('DUPLICATE_CHAPTER', '03 逐章表章节编号重复', duplicates.join('、'))
+  }
+  if (new Set(chapterNumbers).size > 0) {
+    const sorted = [...new Set(chapterNumbers)].sort((a, b) => Number(a) - Number(b))
+    const gaps = []
+    for (let index = 1; index < sorted.length; index++) {
+      const previous = Number(sorted[index - 1])
+      const current = Number(sorted[index])
+      if (current - previous > 1) {
+        gaps.push(
+          current - previous <= 1000
+            ? Array.from({ length: current - previous - 1 }, (_, offset) =>
+                String(previous + offset + 1),
+              ).join('、')
+            : `${previous + 1}–${current - 1}`,
+        )
+      }
+    }
+    if (gaps.length > 0) {
+      addFinding('CHAPTER_NUMBER_GAP', '03 逐章表章节编号存在缺口,请核对是否有意跳号', gaps.join('、'))
+    }
   }
 }
 
-// 04:伏笔表 / 统一名表 / 自检十问
 let foreshadowingCount = 0
 if (files['04-']) {
-  const t4 = files['04-'].text
-  for (const title of ['## 伏笔表', '## 统一名表', '## 自检十问']) {
-    if (!t4.includes(title)) {
-      warnings.push({ code: 'MISSING_SECTION', message: `04 缺少「${title}」小节`, detail: '' })
+  const text = files['04-'].text
+  const foreshadowing = getSection(text, '伏笔/承诺表(按需)')
+  if (foreshadowing !== null) {
+    const listedIds = firstColumn(foreshadowing, ['编号', '线索/承诺'])
+    const ids = listedIds.filter((value) => /^F\d{2,}$/.test(value))
+    foreshadowingCount = ids.length
+    const malformedIds = listedIds.filter((value) => !/^F\d{2,}$/.test(value))
+    if (malformedIds.length > 0) {
+      addFinding(
+        'BAD_FORESHADOW_ID',
+        '04 伏笔编号应使用 F01 式两位及以上编号',
+        malformedIds.join('、'),
+      )
+    }
+    const duplicates = [...new Set(ids.filter((id, i) => ids.indexOf(id) !== i))]
+    if (duplicates.length > 0) {
+      addFinding('DUPLICATE_FORESHADOW', '04 伏笔编号重复', duplicates.join('、'))
+    }
+    const outlineAndMain = `${files['02-']?.text ?? ''}\n${outlineText}`
+    const undefinedIds = [...new Set([...outlineAndMain.matchAll(/\bF\d{2,}\b/g)].map((m) => m[0]))]
+      .filter((id) => !ids.includes(id))
+    if (undefinedIds.length > 0) {
+      addFinding('UNDEFINED_FORESHADOW', '02/03 引用了未在 04 定义的伏笔编号', undefinedIds.join('、'))
+    }
+    const unreferencedIds = ids.filter((id) => !outlineAndMain.includes(id))
+    if (unreferencedIds.length > 0) {
+      addFinding(
+        'UNREFERENCED_FORESHADOW',
+        '04 中的伏笔尚未关联到 02/03 的章节规划',
+        unreferencedIds.join('、'),
+      )
     }
   }
-  const ids = tableFirstColumn(section(t4, '## 伏笔表'))
-  foreshadowingCount = ids.length
-  const badIds = ids.filter((id) => !/^F\d{2}$/.test(id))
-  if (badIds.length > 0) {
-    warnings.push({
-      code: 'BAD_FORESHADOW_ID',
-      message: '伏笔编号应统一为 F01 式两位编号:',
-      detail: badIds.join('、'),
-    })
-  }
-  const corpus23 = (files['02-']?.text ?? '') + text03
-  const orphans = ids.filter((id) => !corpus23.includes(id))
-  if (orphans.length > 0) {
-    warnings.push({
-      code: 'ORPHAN_FORESHADOW',
-      message: '以下伏笔编号未在 02/03 正文中被引用(只埋不挂,写作时容易忘):',
-      detail: orphans.join('、'),
-    })
-  }
-  const used = [...new Set([...corpus23.matchAll(/F\d{2}/g)].map((m) => m[0]))]
-  const undefinedIds = used.filter((id) => !ids.includes(id))
-  if (undefinedIds.length > 0) {
-    warnings.push({
-      code: 'UNDEFINED_FORESHADOW',
-      message: '以下伏笔编号在 02/03 被引用,但 04 伏笔表没有定义:',
-      detail: undefinedIds.join('、'),
-    })
-  }
-  const names = tableFirstColumn(section(t4, '## 统一名表'))
-  const text01 = files['01-']?.text ?? ''
-  const missingNames = names.filter((n) => !text01.includes(n))
-  if (missingNames.length > 0) {
-    warnings.push({
-      code: 'NAME_NOT_IN_01',
-      message: '统一名表以下定稿名未出现在 01(拼写不一致或漏登记):',
-      detail: missingNames.join('、'),
-    })
+  const nameSection = getSection(text, '统一名表(有多名词/改名时)')
+  if (nameSection !== null) {
+    const names = firstColumn(nameSection, ['定稿名', '姓名', '名称'])
+    const missingNames = names.filter((name) => !(files['01-']?.text ?? '').includes(name))
+    if (missingNames.length > 0) {
+      addFinding('NAME_NOT_IN_01', '04 统一名表中的名称未在 01 出现,请核对拼写/登记范围', missingNames.join('、'))
+    }
   }
 }
 
-// 05: 人物图谱与时空线(关系图谱 + 时间线 + 地点线)
-if (files['05-']) {
-  const t5 = files['05-'].text
-  for (const title of ['## 人物关系图谱', '## 时间线', '## 地点线']) {
-    if (!t5.includes(title)) {
-      warnings.push({ code: 'MISSING_SECTION', message: `05 缺少「${title}」小节`, detail: '' })
+const unknownMermaidLabels = new Set()
+let mermaidBlocks = 0
+for (const prefix of ['01-', '05-']) {
+  const file = files[prefix]
+  if (!file) {
+    continue
+  }
+  const blocks = [...file.text.matchAll(/```mermaid\b[^\r\n]*\r?\n([\s\S]*?)```/gi)]
+  mermaidBlocks += blocks.length
+  const names = new Set(
+    firstColumn(getSection(files['01-']?.text ?? '', '主要人物') ?? '', [
+      '姓名/称呼',
+      '姓名',
+    ]),
+  )
+  for (const block of blocks) {
+    const syntax = block[1]
+      .replace(/%%.*$/gm, '')
+      .replace(/"(?:\\.|[^"\\])*"/g, '')
+      .replace(/\|[^|\r\n]*\|/g, '')
+    const nonAscii = new Set([...syntax.matchAll(/[^\x00-\x7f]+/g)].map((match) => match[0]))
+    for (const fragment of nonAscii) {
+      addFinding(
+        'MERMAID_NON_ASCII_SYNTAX',
+        `${file.name} Mermaid 标签外存在非 ASCII 文本,请检查是否误作节点 id`,
+        fragment,
+      )
     }
-  }
-  if (!t5.includes('📖')) {
-    warnings.push({
-      code: 'NO_TEACH_NOTE',
-      message: '05 缺少「📖 教学注释」引用块',
-      detail: '',
-    })
-  }
-  const blocks5 = [...t5.matchAll(/```mermaid\r?\n([\s\S]*?)```/g)]
-  if (blocks5.length === 0) {
-    warnings.push({
-      code: 'NO_MERMAID_05',
-      message: '05 缺少人物关系图谱 mermaid 图(总图谱按阵营分组)',
-      detail: '',
-    })
-  }
-  for (const block of blocks5) {
-    for (const match of block[1].matchAll(/(^|\s)([^\s"'\[\]():]+)[[(]/g)) {
-      if (CJK.test(match[2])) {
-        warnings.push({
-          code: 'MERMAID_CJK_ID_05',
-          message: `05 mermaid 节点 id 含中文:「${match[2]}」,应改为 ASCII id、中文放引号内标签`,
-          detail: '',
-        })
+    for (const match of block[1].matchAll(/\["([^"]+)"\]/g)) {
+      const label = match[1].replace(/\(.*?\)/g, '').trim()
+      if (prefix === '01-' && label && names.size > 0 && !names.has(label)) {
+        unknownMermaidLabels.add(label)
       }
     }
   }
 }
+if (unknownMermaidLabels.size > 0) {
+  addFinding(
+    'MERMAID_LABELS_NOT_IN_TABLE',
+    '01 Mermaid 人物标签未出现在主要人物表(如确为阵营/身份说明可忽略)',
+    [...unknownMermaidLabels].join('、'),
+  )
+}
 
+const errorCount = findings.filter((finding) => finding.severity === 'error').length
 console.log(
   JSON.stringify(
     {
       files: Object.fromEntries(
-        Object.entries(files).map(([prefix, value]) => [prefix, value ? value.name : null]),
+        Object.entries(files).map(([prefix, file]) => [prefix, file?.name ?? null]),
       ),
       chapterCount,
       foreshadowingCount,
       mermaidBlocks,
-      warningCount: warnings.length,
-      warnings,
+      errorCount,
+      warningCount: findings.length - errorCount,
+      warnings: findings,
     },
     null,
     2,
   ),
 )
+if (errorCount > 0) {
+  process.exitCode = 1
+}

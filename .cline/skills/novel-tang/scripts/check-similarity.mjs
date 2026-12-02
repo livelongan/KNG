@@ -1,130 +1,179 @@
 #!/usr/bin/env node
 /**
- * 原稿/重写稿逐行 n-gram 查重(零依赖,Node 18+)。
+ * Heuristically locate exact contiguous n-grams shared by two UTF-8 files (Node 18+, no dependencies).
  *
- * 用法:   node check-similarity.mjs <原稿文件> <重写稿文件> [--n=12]
- * 输出:   JSON { n, originalChars, copyChars, duplicateChars, ratio, longestCommonRun,
- *                violationCount, violations: [{ length, copyLine, originalLine, text }] }
- *
- * - 检测两文件中连续 ≥ n 字符的相同片段(跨行片段会拆成多段上报)。
- * - violations 按 length 降序,最多返回 50 条;text 超过 60 字符时截断并注明总长。
- * - violationCount > 0 表示需要继续改写;longestCommonRun 应 ≤ n。
+ * Usage: node check-similarity.mjs <source-file> <draft-file> [--n=12]
+ * Matches are searched within each line; this is a review aid, not a plagiarism or copyright detector.
  */
 import { readFileSync } from 'node:fs'
 import process from 'node:process'
 
+const MAX_CANDIDATES_PER_GRAM = 256
 const args = process.argv.slice(2)
-let n = 12
 const files = []
+let n = 12
+
 for (const arg of args) {
-  if (arg.startsWith('--n=')) {
-    const parsed = Number.parseInt(arg.slice(4), 10)
-    if (Number.isFinite(parsed) && parsed >= 4) {
-      n = parsed
-    } else {
-      console.error('无效的 --n 参数')
-      process.exit(1)
-    }
-  } else {
+  if (!arg.startsWith('--')) {
     files.push(arg)
+    continue
+  }
+  const match = /^--n=(\d+)$/.exec(arg)
+  if (!match) {
+    console.error(`无效参数: ${arg};支持的参数只有 --n=<正整数>`)
+    process.exit(1)
+  }
+  n = Number(match[1])
+  if (!Number.isSafeInteger(n) || n < 1 || n > 1000) {
+    console.error('--n 必须是 1 到 1000 之间的整数')
+    process.exit(1)
   }
 }
 
 if (files.length !== 2) {
-  console.error('用法: node check-similarity.mjs <原稿文件> <重写稿文件> [--n=12]')
+  console.error('用法: node check-similarity.mjs <原稿文件> <改写稿文件> [--n=12]')
   process.exit(1)
 }
 
-const readLines = (path) => readFileSync(path, 'utf8').split(/\r?\n/)
-const originalLines = readLines(files[0])
-const copyLines = readLines(files[1])
-
-// 索引原稿全部 n-gram → 出现的行号列表
-const index = new Map()
-for (let li = 0; li < originalLines.length; li++) {
-  const line = originalLines[li]
-  for (let i = 0; i + n <= line.length; i++) {
-    const gram = line.slice(i, i + n)
-    const list = index.get(gram)
-    if (list) {
-      list.push(li)
-    } else {
-      index.set(gram, [li])
-    }
+function readLines(filePath) {
+  try {
+    return readFileSync(filePath, 'utf8')
+      .split(/\r\n|\n|\r/)
+      .map((line) => [...line])
+  } catch (error) {
+    throw new Error(`无法读取文件「${filePath}」: ${error.message}`)
   }
 }
 
-const violations = []
-let duplicateChars = 0
+function isWhitespace(character) {
+  return /\s/u.test(character)
+}
 
-for (let ci = 0; ci < copyLines.length; ci++) {
-  const line = copyLines[ci]
-  let i = 0
-  while (i + n <= line.length) {
-    const gram = line.slice(i, i + n)
-    const candidates = index.get(gram)
-    if (!candidates) {
-      i += 1
-      continue
+function countNonWhitespace(lines) {
+  return lines.reduce(
+    (total, line) => total + line.reduce((count, char) => count + Number(!isWhitespace(char)), 0),
+    0,
+  )
+}
+
+function gramAt(line, start, length) {
+  return line.slice(start, start + length).join('')
+}
+
+function buildIndex(lines) {
+  const index = new Map()
+  let truncatedGramCount = 0
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex]
+    for (let offset = 0; offset + n <= line.length; offset++) {
+      const gram = gramAt(line, offset, n)
+      const occurrences = index.get(gram)
+      if (!occurrences) {
+        index.set(gram, [{ lineIndex, offset }])
+      } else if (occurrences.length < MAX_CANDIDATES_PER_GRAM) {
+        occurrences.push({ lineIndex, offset })
+      } else if (occurrences.length === MAX_CANDIDATES_PER_GRAM) {
+        truncatedGramCount++
+        occurrences.push(null)
+      }
     }
-    // 在候选原稿行上向右扩展,取最长匹配
-    let bestLength = n
-    let bestOriginalLine = candidates[0]
-    for (const li of candidates) {
-      const sourceLine = originalLines[li]
-      const start = sourceLine.indexOf(gram)
-      if (start < 0) {
+  }
+  return { index, truncatedGramCount }
+}
+
+function findMatches(originalLines, draftLines, index) {
+  const matches = []
+  let duplicateChars = 0
+  let matchedCharsIncludingWhitespace = 0
+
+  for (let draftLineIndex = 0; draftLineIndex < draftLines.length; draftLineIndex++) {
+    const draftLine = draftLines[draftLineIndex]
+    let offset = 0
+    while (offset + n <= draftLine.length) {
+      const gram = gramAt(draftLine, offset, n)
+      const candidates = index.get(gram)
+      if (!candidates) {
+        offset++
         continue
       }
-      let length = n
-      while (
-        i + length < line.length &&
-        start + length < sourceLine.length &&
-        line[i + length] === sourceLine[start + length]
-      ) {
-        length += 1
+
+      let bestLength = n
+      let bestSource = candidates[0]
+      for (const candidate of candidates) {
+        if (!candidate) {
+          continue
+        }
+        const sourceLine = originalLines[candidate.lineIndex]
+        let length = n
+        while (
+          offset + length < draftLine.length &&
+          candidate.offset + length < sourceLine.length &&
+          draftLine[offset + length] === sourceLine[candidate.offset + length]
+        ) {
+          length++
+        }
+        if (length > bestLength) {
+          bestLength = length
+          bestSource = candidate
+        }
       }
-      if (length > bestLength) {
-        bestLength = length
-        bestOriginalLine = li
-      }
+
+      const text = gramAt(draftLine, offset, bestLength)
+      const nonWhitespaceLength = [...text].filter((char) => !isWhitespace(char)).length
+      matches.push({
+        length: bestLength,
+        draftLine: draftLineIndex + 1,
+        sourceLine: bestSource.lineIndex + 1,
+        text,
+      })
+      duplicateChars += nonWhitespaceLength
+      matchedCharsIncludingWhitespace += bestLength
+      offset += bestLength
     }
-    violations.push({
-      length: bestLength,
-      copyLine: ci + 1,
-      originalLine: bestOriginalLine + 1,
-      text: line.slice(i, i + bestLength),
-    })
-    duplicateChars += bestLength
-    i += bestLength
   }
+
+  matches.sort((left, right) => right.length - left.length || left.draftLine - right.draftLine)
+  return { matches, duplicateChars, matchedCharsIncludingWhitespace }
 }
 
-violations.sort((a, b) => b.length - a.length || a.copyLine - b.copyLine)
-
-const originalChars = originalLines.join('').replace(/\s/g, '').length
-const copyChars = copyLines.join('').replace(/\s/g, '').length
-const longestCommonRun = violations.reduce((max, item) => Math.max(max, item.length), 0)
-
-console.log(
-  JSON.stringify(
-    {
-      n,
-      originalChars,
-      copyChars,
-      duplicateChars,
-      ratio: copyChars === 0 ? 0 : Number((duplicateChars / copyChars).toFixed(4)),
-      longestCommonRun,
-      violationCount: violations.length,
-      violations: violations.slice(0, 50).map((item) => ({
-        ...item,
-        text:
-          item.text.length > 60
-            ? `${item.text.slice(0, 60)}…(共 ${item.length} 字)`
-            : item.text,
-      })),
-    },
-    null,
-    2,
-  ),
-)
+try {
+  const originalLines = readLines(files[0])
+  const draftLines = readLines(files[1])
+  const { index, truncatedGramCount } = buildIndex(originalLines)
+  const { matches, duplicateChars, matchedCharsIncludingWhitespace } = findMatches(
+    originalLines,
+    draftLines,
+    index,
+  )
+  const originalChars = countNonWhitespace(originalLines)
+  const draftChars = countNonWhitespace(draftLines)
+  const longestCommonRun = matches.reduce((max, match) => Math.max(max, match.length), 0)
+  const output = {
+    n,
+    scope: 'exact contiguous Unicode code points within the same line',
+    originalChars,
+    copyChars: draftChars,
+    draftChars,
+    duplicateChars,
+    matchedCharsIncludingWhitespace,
+    ratio: draftChars === 0 ? 0 : Number((duplicateChars / draftChars).toFixed(4)),
+    longestCommonRun,
+    violationCount: matches.length,
+    truncatedGramCount,
+    truncatedCandidateNote:
+      truncatedGramCount > 0
+        ? `Some source n-grams had more than ${MAX_CANDIDATES_PER_GRAM} occurrences; results are approximate.`
+        : '',
+    violations: matches.slice(0, 50).map((match) => ({
+      ...match,
+      text:
+        [...match.text].length > 60
+          ? `${[...match.text].slice(0, 60).join('')}…(共 ${match.length} 字)`
+          : match.text,
+    })),
+  }
+  console.log(JSON.stringify(output, null, 2))
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error))
+  process.exitCode = 1
+}

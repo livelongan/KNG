@@ -1,52 +1,102 @@
 #!/usr/bin/env node
 /**
- * 校验 novel-analyze 产出文档之间的机械一致性(零依赖,Node 18+)。
+ * 校验 novel-analyze 产出文档的结构和基础一致性(零依赖,Node 18+)。
  *
- * 用法:   node verify-analysis.mjs <书名-analysis 目录>
- * 检查:
- *   1. 04「人物弧线」的人物都出现在 03「人物速览表」
- *   2. 03 mermaid 引号标签若不在速览表 → 提示核对(身份/组织名可忽略)
- *   3. mermaid 节点 id 应为纯 ASCII(含中文 → 警告)
- *   4. 03 存在 mermaid 代码块且围栏配对
- *   5. 05「专有名词表」的术语在 01–04 中至少出现一次(孤立术语)
- * 输出:JSON { files, mermaidBlocks, warningCount, warnings: [{ code, message, detail }] }
+ * 用法: node verify-analysis.mjs <书名-analysis 目录>
+ * 结构错误会以非零状态结束;语义一致性问题作为 warning 输出,仍需人工核对。
  */
-import { readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import process from 'node:process'
 
-const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
+const REQUIRED_SECTIONS = {
+  '01-': ['全书结构', '情节主线', '逐章梗概', '未回收伏笔 / 疑点'],
+  '02-': ['一句话简介', '简介（约 200 字）', '题材标签', '世界观', '信息依据与不确定项'],
+  '03-': ['人物速览表', '关系图', '多重身份', '阵营划分', '关系明细表'],
+  '04-': ['主时间线', '空间线', '人物弧线'],
+  '05-': ['力量 / 能力体系', '组织与势力', '地理与场景', '物品 / 道具', '规则与禁忌', '专有名词表'],
+}
+const ERROR_CODES = new Set([
+  'DUPLICATE_FILE',
+  'FILE_READ_ERROR',
+  'MISSING_FILE',
+  'MISSING_SECTION',
+  'NO_MERMAID',
+  'UNBALANCED_FENCE',
+  'MERMAID_NON_ASCII_ID',
+])
 
-const dir = process.argv[2]
-if (!dir) {
-  console.error('用法: node verify-analysis.mjs <书名-analysis 目录>')
+function emitFatal(message) {
+  console.error(message)
   process.exit(1)
 }
 
-function readFileByPrefix(prefix) {
+const inputDir = process.argv[2]
+if (!inputDir) {
+  emitFatal('用法: node verify-analysis.mjs <书名-analysis 目录>')
+}
+
+const dir = resolve(inputDir)
+try {
+  if (!statSync(dir).isDirectory()) {
+    emitFatal(`输入路径不是目录: ${dir}`)
+  }
+} catch (error) {
+  emitFatal(`无法访问输入目录「${dir}」: ${error.message}`)
+}
+
+const warnings = []
+function addIssue(code, message, detail = '') {
+  warnings.push({
+    severity: ERROR_CODES.has(code) ? 'error' : 'warning',
+    code,
+    message,
+    detail,
+  })
+}
+
+let entries
+try {
+  entries = readdirSync(dir).sort()
+} catch (error) {
+  emitFatal(`无法读取输入目录「${dir}」: ${error.message}`)
+}
+
+const files = {}
+for (const prefix of Object.keys(REQUIRED_SECTIONS)) {
+  const matches = entries.filter(
+    (entry) => entry.startsWith(prefix) && entry.toLowerCase().endsWith('.md'),
+  )
+  if (matches.length === 0) {
+    addIssue('MISSING_FILE', `缺少 ${prefix}*.md`)
+    files[prefix] = null
+    continue
+  }
+  if (matches.length > 1) {
+    addIssue('DUPLICATE_FILE', `${prefix} 有多个候选文件,请保留唯一文件`, matches.join('、'))
+  }
+  const name = matches[0]
   try {
-    const name = readdirSync(dir).find(
-      (entry) => entry.startsWith(prefix) && entry.toLowerCase().endsWith('.md'),
-    )
-    if (!name) {
-      return null
-    }
-    return { name, text: readFileSync(join(dir, name), 'utf8') }
-  } catch {
+    files[prefix] = { name, text: readFileSync(join(dir, name), 'utf8') }
+  } catch (error) {
+    addIssue('FILE_READ_ERROR', `无法读取文件 ${name}`, error.message)
+    files[prefix] = null
+  }
+}
+
+function getSection(text, title) {
+  const escapedTitle = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const heading = new RegExp(`^##\\s+${escapedTitle}\\s*$`, 'm')
+  const match = heading.exec(text)
+  if (!match) {
     return null
   }
+  const contentStart = match.index + match[0].length
+  const nextHeading = /^##\s+/gm
+  nextHeading.lastIndex = contentStart
+  const nextMatch = nextHeading.exec(text)
+  return text.slice(contentStart, nextMatch ? nextMatch.index : text.length)
 }
-
-function section(text, title) {
-  const start = text.indexOf(title)
-  if (start < 0) {
-    return ''
-  }
-  const next = text.indexOf('\n## ', start + title.length)
-  return next < 0 ? text.slice(start) : text.slice(start, next)
-}
-
-const SKIP_CELLS = new Set(['姓名', '人物', '术语'])
 
 function tableFirstColumn(sectionText) {
   const values = []
@@ -56,7 +106,11 @@ function tableFirstColumn(sectionText) {
       continue
     }
     const value = (line.split('|')[1] ?? '').trim()
-    if (!value || SKIP_CELLS.has(value) || /^:?-+:?$/.test(value)) {
+    if (
+      !value ||
+      ['姓名', '人物', '术语'].includes(value) ||
+      /^:?-+:?$/.test(value)
+    ) {
       continue
     }
     values.push(value)
@@ -64,44 +118,52 @@ function tableFirstColumn(sectionText) {
   return values
 }
 
-const warnings = []
-const files = {}
-for (const prefix of ['01-', '02-', '03-', '04-', '05-']) {
-  files[prefix] = readFileByPrefix(prefix)
-  if (!files[prefix]) {
-    warnings.push({ code: 'MISSING_FILE', message: `缺少 ${prefix}*.md`, detail: '' })
+for (const [prefix, requiredSections] of Object.entries(REQUIRED_SECTIONS)) {
+  const file = files[prefix]
+  if (!file) {
+    continue
+  }
+  for (const title of requiredSections) {
+    if (getSection(file.text, title) === null) {
+      addIssue('MISSING_SECTION', `${file.name} 缺少「## ${title}」小节`)
+    }
   }
 }
 
-// 03:速览表人名 + mermaid 检查
 const overviewNames = new Set()
 let mermaidBlocks = 0
 if (files['03-']) {
-  for (const name of tableFirstColumn(section(files['03-'].text, '## 人物速览表'))) {
-    overviewNames.add(name)
+  const overview = getSection(files['03-'].text, '人物速览表')
+  if (overview !== null) {
+    for (const name of tableFirstColumn(overview)) {
+      overviewNames.add(name)
+    }
   }
-  const blocks = [...files['03-'].text.matchAll(/```mermaid\r?\n([\s\S]*?)```/g)]
+
+  const text = files['03-'].text
+  const blocks = [...text.matchAll(/```mermaid\b[^\r\n]*\r?\n([\s\S]*?)```/gi)]
   mermaidBlocks = blocks.length
   if (mermaidBlocks === 0) {
-    warnings.push({
-      code: 'NO_MERMAID',
-      message: '03-人物关系.md 中没有 mermaid 关系图',
-      detail: '',
-    })
+    addIssue('NO_MERMAID', '03-人物关系.md 中没有 mermaid 关系图')
+  }
+  const fenceCount = [...text.matchAll(/^```/gm)].length
+  if (fenceCount % 2 !== 0) {
+    addIssue('UNBALANCED_FENCE', '03-人物关系.md 的 Markdown 代码围栏未配对')
   }
 
   const unknownLabels = new Set()
   for (const block of blocks) {
     const body = block[1]
-    // 节点 id 含中文(形如 `中文[` 或 `中文(` 的节点定义)
-    for (const match of body.matchAll(/(^|\s)([^\s"'[\]():]+)[[(]/g)) {
-      if (CJK.test(match[2])) {
-        warnings.push({
-          code: 'MERMAID_CJK_ID',
-          message: `mermaid 节点 id 含中文:「${match[2]}」,应改为 ASCII id、中文放引号内标签`,
-          detail: '',
-        })
-      }
+    const syntax = body
+      .replace(/%%.*$/gm, '')
+      .replace(/"(?:\\.|[^"\\])*"/g, '')
+      .replace(/\|[^|\r\n]*\|/g, '')
+    const nonAscii = new Set([...syntax.matchAll(/[^\x00-\x7f]+/g)].map((match) => match[0]))
+    for (const fragment of nonAscii) {
+      addIssue(
+        'MERMAID_NON_ASCII_ID',
+        `mermaid 语法或节点 id「${fragment}」含非 ASCII 字符;请将文本放入双引号标签`,
+      )
     }
     for (const match of body.matchAll(/\["([^"]+)"\]/g)) {
       const core = match[1].replace(/\(.*?\)/g, '').trim()
@@ -111,49 +173,49 @@ if (files['03-']) {
     }
   }
   if (unknownLabels.size > 0) {
-    warnings.push({
-      code: 'MERMAID_LABELS_NOT_IN_TABLE',
-      message: '以下 mermaid 标签未出现在 03 速览表(若为身份/组织/地名可忽略):',
-      detail: [...unknownLabels].join('、'),
-    })
+    addIssue(
+      'MERMAID_LABELS_NOT_IN_TABLE',
+      '以下 mermaid 标签未出现在 03 速览表(若为身份/组织/地名可忽略):',
+      [...unknownLabels].join('、'),
+    )
   }
 }
 
-// 04:人物弧线小节标题与速览表对齐
 if (files['04-'] && files['03-']) {
-  const arcSection = section(files['04-'].text, '## 人物弧线')
-  if (!arcSection) {
-    warnings.push({ code: 'NO_ARC_SECTION', message: '04 缺少「## 人物弧线」小节', detail: '' })
-  } else {
+  const arcSection = getSection(files['04-'].text, '人物弧线')
+  if (arcSection !== null) {
     const unknownNames = [...arcSection.matchAll(/^### (.+)$/gm)]
       .map((match) => match[1].trim())
       .filter((name) => name && !overviewNames.has(name))
     if (unknownNames.length > 0) {
-      warnings.push({
-        code: 'ARC_NAME_NOT_IN_TABLE',
-        message: '04 人物弧线的以下人物不在 03 人物速览表中(拼写不一致或漏登记):',
-        detail: unknownNames.join('、'),
-      })
+      addIssue(
+        'ARC_NAME_NOT_IN_TABLE',
+        '04 人物弧线的以下人物不在 03 人物速览表中(拼写不一致或漏登记):',
+        unknownNames.join('、'),
+      )
     }
   }
 }
 
-// 05:专有名词孤立检查
 if (files['05-']) {
-  const terms = tableFirstColumn(section(files['05-'].text, '## 专有名词表'))
-  const corpus = ['01-', '02-', '03-', '04-']
-    .map((prefix) => files[prefix]?.text ?? '')
-    .join('')
-  const orphans = terms.filter((term) => !corpus.includes(term))
-  if (orphans.length > 0) {
-    warnings.push({
-      code: 'ORPHAN_TERM',
-      message: `以下 ${orphans.length} 个术语未在 01–04 中出现(孤立设定,请核对):`,
-      detail: orphans.slice(0, 20).join('、'),
-    })
+  const termsSection = getSection(files['05-'].text, '专有名词表')
+  if (termsSection !== null) {
+    const terms = tableFirstColumn(termsSection)
+    const corpus = ['01-', '02-', '03-', '04-']
+      .map((prefix) => files[prefix]?.text ?? '')
+      .join('')
+    const orphans = terms.filter((term) => !corpus.includes(term))
+    if (orphans.length > 0) {
+      addIssue(
+        'ORPHAN_TERM',
+        `以下 ${orphans.length} 个术语未在 01–04 中出现(孤立设定,请核对):`,
+        orphans.slice(0, 20).join('、'),
+      )
+    }
   }
 }
 
+const errorCount = warnings.filter((item) => item.severity === 'error').length
 console.log(
   JSON.stringify(
     {
@@ -161,10 +223,14 @@ console.log(
         Object.entries(files).map(([prefix, value]) => [prefix, value ? value.name : null]),
       ),
       mermaidBlocks,
-      warningCount: warnings.length,
+      errorCount,
+      warningCount: warnings.length - errorCount,
       warnings,
     },
     null,
     2,
   ),
 )
+if (errorCount > 0) {
+  process.exitCode = 1
+}

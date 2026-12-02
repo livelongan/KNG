@@ -1,164 +1,232 @@
 #!/usr/bin/env node
 /**
- * 列出小说原稿章节文件(.md/.txt),或对比原稿/副本目录的章节覆盖情况(零依赖,Node 18+)。
+ * List eligible novel files or compare source/output chapter coverage (Node 18+, no dependencies).
  *
- * 用法:
- *   node list-chapters.mjs <目录|文件> [更多目录或文件...]     列出章节
- *   node list-chapters.mjs <原稿目录> <副本目录>               对比覆盖情况
- *
- * 输出 JSON:
- *   列表模式 { count, totalBytes, totalChars, files: [{ path, lines, chars, bytes }] }
- *   对比模式 { count, copyCount, missingInCopy: [...], extraInCopy: [...] }
- *   (chars = 去空白字符数,即中文语境的"字数")
- *
- * - 目录递归扫描;按章节名自然排序(第2章排在第10章前,中文数字排序不可靠)。
- * - 自动忽略 summary.md、进度文件、隐藏文件与目录、非 md/markdown/txt。
+ * List:    node list-chapters.mjs <file-or-directory> [more inputs...]
+ * Compare: node list-chapters.mjs <source-directory> <output-directory>
+ * chars counts Unicode code points after whitespace is removed; it is not a word count.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import process from 'node:process'
 
 const CHAPTER_EXT = new Set(['.md', '.markdown', '.txt'])
-const EXCLUDED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage'])
+const EXCLUDED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.nuxt',
+])
 const EXCLUDED_NAMES = new Set([
   'summary.md',
+  'readme.md',
+  '_progress.md',
   '.novel-rewrite-progress.md',
+  '.novel-outline-progress.md',
+  '.novel-analyze-progress.md',
+  '.novel-ming-progress.md',
+  '.novel-stone-progress.md',
+  '.novel-tang-progress.md',
   '.translate-zh-progress.md',
 ])
-
+const OUTPUT_DIR_SUFFIXES = ['-copy', '-analysis', '-outline']
 const collator = new Intl.Collator('zh', { numeric: true, sensitivity: 'base' })
+const CJK_NUMERAL_CHAPTER = /第[〇零一二两三四五六七八九十百千万]+[章节回]/
 
 function isChapterFile(name) {
   const lower = name.toLowerCase()
   if (lower.startsWith('.') || EXCLUDED_NAMES.has(lower)) {
     return false
   }
-  const dot = lower.lastIndexOf('.')
-  if (dot < 0) {
-    return false
-  }
-  return CHAPTER_EXT.has(lower.slice(dot))
+  const extension = lower.slice(lower.lastIndexOf('.'))
+  return CHAPTER_EXT.has(extension)
 }
 
-function toDisplayPath(root, absPath) {
-  const rel = relative(root, absPath)
-  if (rel && !rel.startsWith('..')) {
-    return rel.replaceAll(sep, '/')
-  }
-  return absPath.replaceAll(sep, '/')
+function isExcludedDirectory(name) {
+  const lower = name.toLowerCase()
+  return (
+    lower.startsWith('.') ||
+    EXCLUDED_DIRS.has(lower) ||
+    OUTPUT_DIR_SUFFIXES.some((suffix) => lower.endsWith(suffix))
+  )
 }
 
-function* walkFiles(dir) {
-  let entries
-  try {
-    entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return
-  }
-  for (const entry of entries) {
-    const absPath = join(dir, entry.name)
+function walkFiles(directory) {
+  const files = []
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const fullPath = join(directory, entry.name)
     if (entry.isDirectory()) {
-      if (!EXCLUDED_DIRS.has(entry.name) && !entry.name.startsWith('.')) {
-        yield* walkFiles(absPath)
+      if (!isExcludedDirectory(entry.name)) {
+        files.push(...walkFiles(fullPath))
       }
     } else if (entry.isFile() && isChapterFile(entry.name)) {
-      yield absPath
+      files.push(fullPath)
     }
   }
+  return files
 }
 
-function collectChapters(arg) {
-  const absTarget = resolve(arg)
-  let stat
+function resolveInput(input) {
+  const fullPath = resolve(input)
+  let info
   try {
-    stat = statSync(absTarget)
-  } catch {
-    console.error(`跳过(路径不存在): ${arg}`)
-    return []
+    info = statSync(fullPath)
+  } catch (error) {
+    throw new Error(`输入路径不存在或不可访问「${input}」: ${error.message}`)
   }
-  if (stat.isFile()) {
-    return [absTarget]
+  if (info.isDirectory()) {
+    return { path: fullPath, isDirectory: true }
   }
-  return [...walkFiles(absTarget)]
+  if (info.isFile() && isChapterFile(basename(fullPath))) {
+    return { path: fullPath, isDirectory: false }
+  }
+  throw new Error(`输入必须是目录或 .md/.markdown/.txt 文件: ${input}`)
 }
 
-function analyze(displayPath, absPath) {
-  const buffer = readFileSync(absPath)
+function displayPath(fullPath) {
+  const fromCwd = relative(process.cwd(), fullPath)
+  return fromCwd && !fromCwd.startsWith(`..${sep}`) && fromCwd !== '..'
+    ? fromCwd.replaceAll(sep, '/')
+    : fullPath.replaceAll(sep, '/')
+}
+
+function sortPaths(paths, root) {
+  return paths.sort((left, right) =>
+    collator.compare(
+      relative(root, left).replaceAll(sep, '/'),
+      relative(root, right).replaceAll(sep, '/'),
+    ),
+  )
+}
+
+function analyze(fullPath) {
+  const buffer = readFileSync(fullPath)
   const text = buffer.toString('utf8')
+  const lines = text.length === 0 ? 0 : text.split(/\r\n|\n|\r/).length
+  const chars = [...text].filter((character) => !/\s/u.test(character)).length
+  return { path: displayPath(fullPath), lines, chars, bytes: buffer.length }
+}
+
+function collectFromInputs(inputs) {
+  const found = new Set()
+  for (const input of inputs) {
+    const target = resolveInput(input)
+    if (target.isDirectory) {
+      for (const file of walkFiles(target.path)) {
+        found.add(file)
+      }
+    } else {
+      found.add(target.path)
+    }
+  }
+  return [...found].sort((left, right) =>
+    collator.compare(displayPath(left), displayPath(right)),
+  )
+}
+
+function compareDirectories(source, output) {
+  const isSameOrChild = (parent, candidate) => {
+    const pathFromParent = relative(parent, candidate)
+    return (
+      pathFromParent === '' ||
+      (!isAbsolute(pathFromParent) &&
+        pathFromParent !== '..' &&
+        !pathFromParent.startsWith(`..${sep}`))
+    )
+  }
+  if (isSameOrChild(source, output) || isSameOrChild(output, source)) {
+    throw new Error('原稿目录与副本目录不能相同或互相嵌套;请使用独立目录进行覆盖对比。')
+  }
+  const sourceFiles = sortPaths(walkFiles(source), source)
+  const outputFiles = sortPaths(walkFiles(output), output)
+  const key = (file, root) =>
+    relative(root, file).replaceAll(sep, '/').toLocaleLowerCase('en-US')
+  const sourceKeys = sourceFiles.map((file) => key(file, source))
+  const outputKeys = outputFiles.map((file) => key(file, output))
+  const sourceSet = new Set(sourceKeys)
+  const outputSet = new Set(outputKeys)
+  const missingInCopy = sourceFiles
+    .filter((file) => !outputSet.has(key(file, source)))
+    .map((file) => relative(source, file).replaceAll(sep, '/'))
+  const extraInCopy = outputFiles
+    .filter((file) => !sourceSet.has(key(file, output)))
+    .map((file) => relative(output, file).replaceAll(sep, '/'))
+  const duplicateSourcePaths = duplicateKeys(sourceKeys)
+  const duplicateOutputPaths = duplicateKeys(outputKeys)
   return {
-    path: displayPath,
-    lines: text.length === 0 ? 0 : text.split('\n').length,
-    chars: text.replace(/\s/g, '').length,
-    bytes: buffer.length,
+    count: sourceFiles.length,
+    sourceCount: sourceFiles.length,
+    copyCount: outputFiles.length,
+    missingInCopy,
+    extraInCopy,
+    duplicateSourcePaths,
+    duplicateOutputPaths,
   }
 }
 
-const args = process.argv.slice(2)
-if (args.length === 0) {
-  console.error(
-    '用法: node list-chapters.mjs <目录|文件>...   或   node list-chapters.mjs <原稿目录> <副本目录>',
-  )
-  process.exit(1)
+function duplicateKeys(keys) {
+  const seen = new Set()
+  const duplicates = new Set()
+  for (const item of keys) {
+    if (seen.has(item)) {
+      duplicates.add(item)
+    }
+    seen.add(item)
+  }
+  return [...duplicates]
 }
 
-const resolved = args.map((arg) => (isAbsolute(arg) ? arg : resolve(arg)))
-const stats = resolved.map((absPath) => {
-  try {
-    return statSync(absPath)
-  } catch {
-    return null
+function main() {
+  const args = process.argv.slice(2)
+  if (args.length === 0) {
+    throw new Error(
+      '用法: node list-chapters.mjs <文件或目录>...  或  node list-chapters.mjs <原稿目录> <副本目录>',
+    )
   }
-})
 
-// 对比模式:两个参数且都是存在的目录
-if (args.length === 2 && stats.every((entry) => entry?.isDirectory())) {
-  const [sourceDir, copyDir] = resolved
-  const sourceKeys = [...walkFiles(sourceDir)]
-    .map((absFile) => relative(sourceDir, absFile).replaceAll(sep, '/'))
-    .sort(collator.compare)
-  const copyKeys = [...walkFiles(copyDir)].map((absFile) =>
-    relative(copyDir, absFile).replaceAll(sep, '/'),
-  )
-  const sourceKeySet = new Set(sourceKeys)
-  const copyKeySet = new Set(copyKeys)
-  const missingInCopy = sourceKeys.filter((key) => !copyKeySet.has(key))
-  const extraInCopy = [...copyKeySet].filter((key) => !sourceKeySet.has(key)).sort(collator.compare)
+  if (args.length === 2) {
+    const first = resolveInput(args[0])
+    const second = resolveInput(args[1])
+    if (first.isDirectory && second.isDirectory) {
+      const report = compareDirectories(first.path, second.path)
+      console.log(JSON.stringify(report, null, 2))
+      return
+    }
+  }
+
+  const files = collectFromInputs(args)
+  if (files.length === 0) {
+    throw new Error('没有找到可处理的 .md/.markdown/.txt 文件;请检查输入路径和扫描范围。')
+  }
+  const results = files.map(analyze)
+  const totalBytes = results.reduce((sum, file) => sum + file.bytes, 0)
+  const totalChars = results.reduce((sum, file) => sum + file.chars, 0)
+  const orderWarnings = results
+    .filter((file) => CJK_NUMERAL_CHAPTER.test(file.path))
+    .map((file) => file.path)
 
   console.log(
     JSON.stringify(
-      { count: sourceKeys.length, copyCount: copyKeySet.size, missingInCopy, extraInCopy },
+      {
+        count: results.length,
+        totalBytes,
+        totalChars,
+        charsDefinition: 'Unicode code points excluding whitespace; not a word count',
+        orderWarnings,
+        files: results,
+      },
       null,
       2,
     ),
   )
-  process.exit(0)
 }
 
-// 列表模式
-const found = new Set()
-for (const arg of args) {
-  for (const absFile of collectChapters(arg)) {
-    found.add(absFile)
-  }
+try {
+  main()
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error))
+  process.exitCode = 1
 }
-
-const chapters = [...found].sort((a, b) =>
-  collator.compare(toDisplayPath(process.cwd(), a), toDisplayPath(process.cwd(), b)),
-)
-
-let totalBytes = 0
-let totalChars = 0
-const files = []
-for (const absFile of chapters) {
-  const displayPath = toDisplayPath(process.cwd(), absFile)
-  try {
-    const info = analyze(displayPath, absFile)
-    totalBytes += info.bytes
-    totalChars += info.chars
-    files.push(info)
-  } catch (error) {
-    console.error(`跳过(无法读取): ${displayPath} — ${error instanceof Error ? error.message : error}`)
-  }
-}
-
-console.log(JSON.stringify({ count: files.length, totalBytes, totalChars, files }, null, 2))
